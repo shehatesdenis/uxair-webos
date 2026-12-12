@@ -8,10 +8,182 @@
 #include <cstdlib>
 #include <mutex>
 #include <time.h>
+#include <dlfcn.h>
+#include <pulse/simple.h>
+#include <thread>
+#include <deque>
+#include <vector>
+#include <condition_variable>
 
 // This firmware exports a three-argument wrapper; the NDK declaration omits taskId.
 extern "C" int acb_video_info(long, const char *, long *) __asm__("AcbAPI_setMediaVideoData");
-struct Media::Impl { std::mutex mutex; std::string video_info; bool retrying=false; };
+struct Media::Impl {
+    std::mutex mutex;
+    std::string video_info;
+    bool retrying=false;
+
+    void *pulse_lib=nullptr;
+    pa_simple *pulse=nullptr;
+    int sample_rate=44100;
+    bool pulse_attempted=false;
+    bool pulse_enabled=false;
+    bool separate_audio=false;
+    bool worker_stop=false;
+
+    std::thread audio_worker;
+    std::mutex audio_mutex;
+    std::condition_variable audio_cv;
+    std::deque<std::vector<uint8_t>> audio_queue;
+    size_t queued_bytes=0;
+
+    void start_worker() {
+        worker_stop=false;
+
+        audio_worker=std::thread([this]() {
+            open_pulse();
+            if(!pulse) return;
+
+            while(true) {
+                std::vector<uint8_t> block;
+
+                {
+                    std::unique_lock<std::mutex> lock(audio_mutex);
+
+                    audio_cv.wait(lock,[this]() {
+                        return worker_stop || !audio_queue.empty();
+                    });
+
+                    if(worker_stop) break;
+
+                    block.swap(audio_queue.front());
+                    audio_queue.pop_front();
+                    queued_bytes-=block.size();
+                }
+
+                int error=0;
+
+                if(pulse_write(pulse,block.data(),
+                               block.size(),&error)<0) {
+                    fprintf(stderr,
+                        "[pulse-worker] write error=%d\n",error);
+                    break;
+                }
+            }
+
+            close_pulse();
+        });
+    }
+
+    void enqueue_audio(const void *data,size_t size) {
+        std::lock_guard<std::mutex> lock(audio_mutex);
+
+        const size_t limit=sample_rate*4/5;
+
+        if(size>limit) return;
+
+        while(!audio_queue.empty() &&
+              queued_bytes+size>limit) {
+            queued_bytes-=audio_queue.front().size();
+            audio_queue.pop_front();
+        }
+
+        const uint8_t *ptr=
+            static_cast<const uint8_t *>(data);
+
+        audio_queue.emplace_back(ptr,ptr+size);
+        queued_bytes+=size;
+
+        audio_cv.notify_one();
+    }
+
+    void stop_worker() {
+        {
+            std::lock_guard<std::mutex> lock(audio_mutex);
+            worker_stop=true;
+            audio_queue.clear();
+            queued_bytes=0;
+        }
+
+        audio_cv.notify_all();
+
+        if(audio_worker.joinable())
+            audio_worker.join();
+    }
+
+    decltype(&pa_simple_new) pulse_new=nullptr;
+    decltype(&pa_simple_write) pulse_write=nullptr;
+    decltype(&pa_simple_free) pulse_free=nullptr;
+    decltype(&pa_simple_flush) pulse_flush=nullptr;
+
+    void open_pulse() {
+        if(pulse_attempted) return;
+        pulse_attempted=true;
+
+        pulse_lib=dlopen("libpulse-simple.so.0",
+                        RTLD_NOW | RTLD_LOCAL);
+
+        if(!pulse_lib) {
+            fprintf(stderr,"[pulse] dlopen failed: %s\\n",
+                    dlerror());
+            return;
+        }
+
+        pulse_new=reinterpret_cast<decltype(pulse_new)>(
+            dlsym(pulse_lib,"pa_simple_new"));
+        pulse_write=reinterpret_cast<decltype(pulse_write)>(
+            dlsym(pulse_lib,"pa_simple_write"));
+        pulse_free=reinterpret_cast<decltype(pulse_free)>(
+            dlsym(pulse_lib,"pa_simple_free"));
+        pulse_flush=reinterpret_cast<decltype(pulse_flush)>(
+            dlsym(pulse_lib,"pa_simple_flush"));
+
+        if(!pulse_new || !pulse_write ||
+           !pulse_free || !pulse_flush) {
+            fprintf(stderr,"[pulse] missing symbols\\n");
+            return;
+        }
+
+        pa_sample_spec spec={
+            PA_SAMPLE_S16LE,
+            static_cast<uint32_t>(sample_rate),
+            2
+        };
+
+        pa_buffer_attr attr={
+            uint32_t(-1),
+            uint32_t(sample_rate * 4 / 10),
+            uint32_t(-1),
+            uint32_t(-1),
+            uint32_t(-1)
+        };
+
+        int error=0;
+
+        pulse=pulse_new(
+            "unix:/var/run/pulse/native",
+            "UxAir",
+            PA_STREAM_PLAYBACK,
+            "pcm_output",
+            "AirPlay Audio",
+            &spec,
+            nullptr,
+            &attr,
+            &error
+        );
+
+        fprintf(stderr,
+            "[pulse] open success=%d error=%d rate=%d\\n",
+            pulse != nullptr,error,sample_rate);
+    }
+
+    void close_pulse() {
+        if(pulse && pulse_free) pulse_free(pulse);
+        pulse=nullptr;
+        if(pulse_lib) dlclose(pulse_lib);
+        pulse_lib=nullptr;
+        pulse_attempted=false;
+    }
+};
 static int video_info_number(const char *message, const char *field) {
     if(!message) return 0;
     std::string text(message);
@@ -95,6 +267,12 @@ bool Media::open(const char *app_id, int width, int height, bool audio, int rate
     feed_calls=0;
     feed_time_ns=feed_max_time_ns=0;
     play_attempts_=0;impl_->retrying=false;
+    impl_->sample_rate=rate;
+    impl_->pulse_enabled=audio_only;
+    impl_->separate_audio=!audio_only && max_fps==60;
+
+    fprintf(stderr,"[pulse-mode] separate_audio=%d\n",
+            int(impl_->separate_audio));
     int64_t phase=monotonic_ns();
     fprintf(stderr,"[media-init] ACB create begin\n");
     acb_ = AcbAPI_create();
@@ -123,7 +301,8 @@ bool Media::open(const char *app_id, int width, int height, bool audio, int rate
     }
     fprintf(stderr,"[media-init] ACB media ID end ms=%.2f\n",(monotonic_ns()-phase)/1e6);
     const std::string payload=starfish_load_payload(app_id,codec==MirrorCodec::ExperimentalHevc?"H265":"H264",
-        width,height,audio,rate,video_source_buffer_bytes,frame_rate,audio_only);
+        width,height,audio && !impl_->separate_audio,
+        rate,video_source_buffer_bytes,frame_rate,audio_only);
     fprintf(stderr,"[media-identity] acb-app-id=%s starfish-app-id=%s source=shared-runtime-id\n",app_id,app_id);
     fprintf(stderr, "[media] Load mode=%s max_fps=%d %s\n", audio_only?"audio-only":"mirroring",max_fps,payload.c_str());
     phase=monotonic_ns();
@@ -168,6 +347,18 @@ void Media::tick() {
     }
 }
 FeedResult Media::feed(const void *data, size_t size, int64_t pts_ns, bool video) {
+    if(!video && impl_->separate_audio) {
+        if(failed || !loaded_ || !data || !size)
+            return FeedResult::Error;
+
+        if(!impl_->audio_worker.joinable())
+            impl_->start_worker();
+
+        impl_->enqueue_audio(data,size);
+        ++feed_audio_accepted;
+
+        return FeedResult::Accepted;
+    }
     if (!api_ || !loaded_ || failed || !data || !size) {
         if(video)++feed_video_rejected;
         return FeedResult::Error;
@@ -186,6 +377,20 @@ FeedResult Media::feed(const void *data, size_t size, int64_t pts_ns, bool video
     uint64_t previous=feed_max_time_ns.load();
     while(previous<elapsed&&!feed_max_time_ns.compare_exchange_weak(previous,elapsed)) {}
     if (reply.find("Ok") != std::string::npos) {
+        if(!video && impl_->pulse_enabled) {
+            impl_->open_pulse();
+
+            if(impl_->pulse) {
+                int error=0;
+                if(impl_->pulse_write(
+                    impl_->pulse,data,size,&error)<0) {
+                    fprintf(stderr,
+                        "[pulse] write failed error=%d\\n",error);
+                    impl_->close_pulse();
+                    impl_->pulse_attempted=true;
+                }
+            }
+        }
         impl_->retrying=false;
         (video?feed_video_accepted:feed_audio_accepted).fetch_add(1);
         return FeedResult::Accepted;
@@ -205,6 +410,9 @@ FeedResult Media::feed(const void *data, size_t size, int64_t pts_ns, bool video
 void Media::eos() { if (api_ && loaded_) api_->pushEOS(); }
 void Media::pause(bool paused) {if(api_&&loaded_) {fprintf(stderr,"[media-state] pause-request=%d ready=%d playing=%d\n",int(paused),int(ready.load()),int(playing.load()));if(paused)api_->Pause();else api_->Play();}}
 void Media::close() {
+    impl_->stop_worker();
+    impl_->close_pulse();
+    impl_->separate_audio=false;
     if(acb_ && loaded_) AcbAPI_setState(acb_,APPSTATE_FOREGROUND,PLAYSTATE_UNLOADED,&task_);
     if (api_) {
         if (loaded_) { api_->Unload(); fprintf(stderr, "[media] unloaded\n"); }
