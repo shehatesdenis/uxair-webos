@@ -7,6 +7,67 @@ UxAir is a native AirPlay mirroring receiver for compatible rooted LG webOS TVs,
 
 UxAir is officially released and has been tested on an LG OLED B7 (2017) running webOS 3.9. Support for newer webOS versions is available as a public Beta.
 
+## CineBeam Edition
+
+Unofficial compatibility fork of UxAir 1.3.0 by [@shehatesdenis](https://github.com/shehatesdenis), modified on December 13, 2026. The original project is [depius/uxair-webos](https://github.com/depius/uxair-webos). Original credits and GPL-3.0-or-later license notices are preserved.
+
+### Tested hardware and features
+
+| Property | Result |
+| --- | --- |
+| Device | LG CineBeam HF65LSR |
+| Firmware | Rockhopper 4.1.0-2012, ARMv7, Starfish |
+| AirPlay music and album artwork | Working |
+| H.264 1080p30 mirroring | Working |
+| H.264 1080p60 mirroring | Smooth video and synchronized audio in manual testing |
+| HEVC, NDL and other devices | Not validated with this fork |
+
+The 1080p60 profile negotiated 1548 × 1080 video. Decoder input rates are not a measurement of displayed FPS. The original compatibility claims below apply to upstream UxAir, not to this fork.
+
+### Changes
+
+- C++11 ABI compatibility with the Starfish symbols exported by this firmware.
+- PulseAudio output for standalone music, retaining the existing Starfish path.
+- Native Starfish audio for 30 FPS mirroring.
+- Independent PulseAudio worker and bounded PCM queue for 60 FPS mirroring; Starfish handles video only.
+- Hardware H.264 video decoding retained.
+
+### Installation
+
+Download the CineBeam IPK and verify its checksum from the [fork's releases page](https://github.com/shehatesdenis/uxair-webos/releases), when available. Rooted webOS and a configured webOS CLI target are required. Back up app state before upgrading in place; the application ID is unchanged.
+
+```sh
+ares-install -d YOUR_TV PATH_TO_CINEBEAM_IPK
+ares-launch -d YOUR_TV com.github.depius.uxair
+```
+
+Select H.264, 1080p and 60 FPS in the application, then connect from Screen Mirroring. Use 30 FPS if necessary.
+
+### Build from source
+
+See [DEVELOPMENT.md](docs/DEVELOPMENT.md) for SDK requirements. The Starfish variant was built on macOS ARM64.
+
+```sh
+git clone -b cinebeam https://github.com/shehatesdenis/uxair-webos.git
+cd uxair-webos
+tools/build.sh --media=starfish
+python3 tools/validate-ipk.py
+python3 tools/source-package.py
+```
+
+The expected IPK is `dist/com.github.depius.uxair_1.3.0_arm-webos3-4.ipk`. See [THIRD_PARTY.md](THIRD_PARTY.md) for corresponding sources and dependency attribution.
+
+### Known limitations
+
+- A Starfish `video-sink-Queu` thread can retain nearly one CPU core after session teardown. Fully exiting the receiver clears its process, but the root cause remains unresolved.
+- The 60 FPS audio worker uses blocking writes outside the media loop. Its queue holds approximately 200 ms of PCM and discards older blocks on overflow; explicit PTS synchronization, flush and error recovery require further work.
+- The PulseAudio library, socket and sink names are firmware-specific. Standalone music still feeds Starfish as well as PulseAudio.
+- Long-running stability, other devices, NDL and actual displayed FPS have not been comprehensively validated.
+
+---
+
+## Original upstream documentation
+
 ## Downloads and compatibility
 
 | TV software | Choose this package | Support |
@@ -122,7 +183,7 @@ This project builds on the excellent work of:
 - [**ALQU-IT**](https://github.com/depius/uxair-webos/pull/10) — the NDL DirectMedia port and its initial C4 testing.
 - [**afds**](https://github.com/depius/uxair-webos/pull/13) — webOS 3.4 startup and SDL 2.0.3 compatibility fixes.
 
-UxAir extends this foundation with additional features, performance improvements, and a redesigned interface. Development and adaptation: [@depius](https://github.com/depius). This repository is [depius/uxair-webos](https://github.com/depius/uxair-webos) (formerly `uxplay-webos`). UxAir is licensed under [GPL-3.0-or-later](LICENSE); corresponding sources, upstream attribution, and third-party notices are preserved in [THIRD_PARTY.md](THIRD_PARTY.md).
+UxAir extends this foundation with additional features, performance improvements, and a redesigned interface. Development and adaptation: [@depius](https://github.com/depius). The upstream repository is [depius/uxair-webos](https://github.com/depius/uxair-webos) (formerly `uxplay-webos`). UxAir is licensed under [GPL-3.0-or-later](LICENSE); corresponding sources, upstream attribution, and third-party notices are preserved in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## Support development
 
