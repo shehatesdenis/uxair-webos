@@ -9,6 +9,9 @@ UxAir is officially released and has been tested on an LG OLED B7 (2017) running
 
 ## CineBeam Edition
 
+<!-- cinebeam-1.4-preview-link -->
+**Direct Video preview (1.4.0):** see the [experimental development branch](https://github.com/shehatesdenis/uxair-webos/tree/cinebeam-exact-resume) for YouTube and Kinopoisk clear HLS playback, split audio, and exact resume. The stable 1.3.0 edition below remains unchanged. Preview packages will appear on the [releases page](https://github.com/shehatesdenis/uxair-webos/releases) after review.
+
 Unofficial compatibility fork of UxAir 1.3.0 by [@shehatesdenis](https://github.com/shehatesdenis), modified on December 13, 2026. The original project is [depius/uxair-webos](https://github.com/depius/uxair-webos). Original credits and GPL-3.0-or-later license notices are preserved.
 
 ### Tested hardware and features
